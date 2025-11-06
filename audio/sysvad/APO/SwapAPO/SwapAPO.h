@@ -97,6 +97,9 @@ public:
     ,   m_fEnableSwapMFX(FALSE)
     {
         m_pf32Coefficients = NULL;
+        vrms_1stLPF_alpha_coefficients = (FLOAT32)((2 * 3.14 * 20000 * 0.0000208) / (2 * 3.14 * 20000 * 0.0000208 + 1));
+        vrms_1stLPF_previous_output[0] = (FLOAT32)0;
+        vrms_1stLPF_previous_output[1] = (FLOAT32)0;
     }
 
     virtual ~CSwapAPOMFX();    // destructor
@@ -204,6 +207,11 @@ public:
 
     // Locked memory
     FLOAT32                                 *m_pf32Coefficients;
+    // for 1st lpf 
+    FLOAT32 vrms_1stLPF_alpha_coefficients;
+    FLOAT32 vrms_1stLPF_previous_output[2];
+    FLOAT32 drc_threshold[2];
+	FLOAT32 drc_ratio[2];
 
 private:
     CCriticalSection                        m_EffectsLock;
@@ -215,8 +223,10 @@ private:
 
     DWORD m_queueId = 0;
     wil::com_ptr_nothrow<SwapMFXApoAsyncCallback> m_asyncCallback;
-
+    
     HRESULT ProprietaryCommunicationWithDriver(IMMDeviceCollection *pDeviceCollection, UINT nSoftwareIoDeviceInCollection, UINT nSoftwareIoConnectorIndex);
+
+
 
 };
 #pragma AVRT_VTABLES_END
@@ -354,6 +364,15 @@ void ProcessSwapScale(
     UINT32   u32ValidFrameCount,
     UINT32   u32SamplesPerFrame,
     FLOAT32 *pf32Coefficients );
+
+void VrmsAmplititudeDetected(
+    FLOAT32* amplititude,
+    const FLOAT32* pf32InputFrames,
+    UINT32   u32ValidFrameCount,
+    UINT32   u32SamplesPerFrame,
+    FLOAT32 alpha,
+    FLOAT32 prevOut1,
+    FLOAT32 prevOut2);
 
 //
 //   Convenience methods

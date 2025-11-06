@@ -111,4 +111,51 @@ void ProcessSwapScale(
         }
     }
 }
+
+void VrmsAmplititudeDetected(
+    FLOAT32* amplititude,
+    const FLOAT32* pf32InputFrames,
+    UINT32   u32ValidFrameCount,
+    UINT32   u32SamplesPerFrame,
+    FLOAT32 alpha,
+    FLOAT32 prevOut1,
+    FLOAT32 prevOut2)
+{
+    UINT32   u32SampleIndex;
+    FLOAT32  fconvert2abs32;
+    FLOAT32  filterout1, filterout2;
+    FLOAT32 filterprevout1, filterprevout2;
+    ASSERT_REALTIME();
+    ATLASSERT(IS_VALID_TYPED_READ_POINTER(pf32InputFrames));
+
+    filterout1 = 0;
+    filterout2 = 0;
+    filterprevout1 = prevOut1;
+    filterprevout2 = prevOut2;
+    // loop through samples
+    while (u32ValidFrameCount--)
+    {
+        for (u32SampleIndex = 0; u32SampleIndex + 1 < u32SamplesPerFrame; u32SampleIndex += 2)
+        {
+			fconvert2abs32 = fabsf(*pf32InputFrames);
+            filterout1 = alpha * fconvert2abs32 + (1.0f - alpha) * filterprevout1;
+            filterprevout1 = filterout1;
+            // apply swap for each stereo pair and scale
+
+
+            pf32InputFrames++;
+            // right output equals left input times 2nd coefficient
+            fconvert2abs32 = fabsf(*pf32InputFrames);
+            filterout2 = alpha * fconvert2abs32 + (1.0f - alpha) * filterprevout2;
+            filterprevout2 = filterout2;
+
+            pf32InputFrames++;;
+        }
+    }
+    *amplititude = filterout1;
+    amplititude++;
+    *amplititude = filterout2;
+}
+
+
 #pragma AVRT_CODE_END

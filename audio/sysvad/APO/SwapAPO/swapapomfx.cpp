@@ -24,7 +24,66 @@
 #include <CustomPropKeys.h>
 #include <propvarutil.h>
 
+#include <cstdarg>
 
+static void GuidToString(_In_ REFGUID guid, _Out_writes_z_(cch) wchar_t* out, size_t cch)
+{
+    // StringFromGUID2 返回字符数（包括终止符），或 0 表示失败
+    if (0 == StringFromGUID2(guid, out, static_cast<int>(cch)))
+    {
+        // 失败时写入占位符
+        if (cch > 0)
+        {
+            out[0] = L'\0';
+        }
+    }
+}
+
+static void PropertyKeyToString(_In_ const PROPERTYKEY& key, _Out_writes_z_(cch) wchar_t* out, size_t cch)
+{
+    wchar_t guidBuf[64] = { 0 };
+    GuidToString(key.fmtid, guidBuf, _countof(guidBuf));
+    swprintf_s(out, cch, L"%s pid=%u", guidBuf, key.pid);
+}
+
+// 基本 HRESULT 输出（兼容原有调用）
+static void LogHr(_In_z_ const wchar_t* msg, HRESULT hr)
+{
+    wchar_t buf[256];
+    swprintf_s(buf, _countof(buf), L"%s hr=0x%08X\n", msg, static_cast<unsigned>(hr));
+    OutputDebugStringW(buf);
+}
+
+// 可变参数格式化输出，支持任意格式（类似 wprintf）
+static void LogHrFmt(_In_z_ const wchar_t* fmt, ...)
+{
+    wchar_t buf[1024];
+    va_list args;
+    va_start(args, fmt);
+    vswprintf_s(buf, _countof(buf), fmt, args);
+    va_end(args);
+    OutputDebugStringW(buf);
+}
+
+// 方便的重载：打印 HRESULT + GUID
+static void LogHrGuid(_In_z_ const wchar_t* msg, HRESULT hr, _In_ REFGUID guid)
+{
+    wchar_t guidBuf[64];
+    GuidToString(guid, guidBuf, _countof(guidBuf));
+    wchar_t buf[512];
+    swprintf_s(buf, _countof(buf), L"%s guid=%s hr=0x%08X\n", msg, guidBuf, static_cast<unsigned>(hr));
+    OutputDebugStringW(buf);
+}
+
+// 方便的重载：打印 HRESULT + PROPERTYKEY
+static void LogHrPropertyKey(_In_z_ const wchar_t* msg, HRESULT hr, _In_ const PROPERTYKEY& pk)
+{
+    wchar_t pkBuf[128];
+    PropertyKeyToString(pk, pkBuf, _countof(pkBuf));
+    wchar_t buf[512];
+    swprintf_s(buf, _countof(buf), L"%s pkey=%s hr=0x%08X\n", msg, pkBuf, static_cast<unsigned>(hr));
+    OutputDebugStringW(buf);
+}
 
 // Static declaration of the APO_REG_PROPERTIES structure
 // associated with this APO.  The number in <> brackets is the
@@ -89,6 +148,7 @@ LONG GetCurrentEffectsSetting(IPropertyStore* properties, PROPERTYKEY pkeyEnable
     // Check the master disable property defined by Windows
     hr = properties->GetValue(PKEY_AudioEndpoint_Disable_SysFx, &var);
     enabled = (SUCCEEDED(hr)) && !((var.vt == VT_UI4) && (var.ulVal != 0));
+    LogHrFmt(L"CSwapAPOMFX::PKEY_AudioEndpoint_Disable_SysFx value=%u, enable = 0x%2x\n", var.ulVal, enabled);
 
     PropVariantClear(&var);
 
@@ -99,6 +159,7 @@ LONG GetCurrentEffectsSetting(IPropertyStore* properties, PROPERTYKEY pkeyEnable
     PropVariantClear(&var);
 
     enabled = enabled && !IsEqualGUID(processingMode, AUDIO_SIGNALPROCESSINGMODE_RAW);
+    LogHrFmt(L"CSwapAPOMFX::AUDIO_SIGNALPROCESSINGMODE_RAW equal = 0x%2x\n", enabled);
 
     return (LONG)enabled;
 }
@@ -118,6 +179,8 @@ HRESULT SwapMFXApoAsyncCallback::Create(
     {
         hr = E_OUTOFMEMORY;
     }
+    LogHr(L"CSwapAPOMFX::SwapMFXApoAsyncCallback::Create(), ", hr);
+
     return hr;
 }
 
@@ -135,6 +198,8 @@ STDMETHODIMP SwapMFXApoAsyncCallback::Invoke(_In_ IRtwqAsyncResult* asyncResult)
         asyncResult->SetStatus(hr);
 
         swapMFXAPO->HandleWorkItemCompleted(asyncResult);
+
+        LogHr(L"CSwapAPOMFX::SwapMFXApoAsyncCallback::Invoke(), ", hr);
     }
 
     return hr;
@@ -234,6 +299,8 @@ STDMETHODIMP_(void) CSwapAPOMFX::APOProcess(
     ATLASSERT(m_pRegProperties->u32MinOutputConnections <= u32NumOutputConnections);
     ATLASSERT(m_pRegProperties->u32MaxOutputConnections >= u32NumOutputConnections);
 
+    LogHrFmt(L" CSwapAPOMFX::APOProcess ppInputConnections[0]->u32BufferFlags = 0x%8x\n", ppInputConnections[0]->u32BufferFlags);
+
     // check APO_BUFFER_FLAGS.
     switch( ppInputConnections[0]->u32BufferFlags )
     {
@@ -267,9 +334,19 @@ STDMETHODIMP_(void) CSwapAPOMFX::APOProcess(
                 (1 < m_u32SamplesPerFrame)
             )
             {
+
                 ProcessSwapScale(pf32InputFrames, pf32InputFrames,
                             ppInputConnections[0]->u32ValidFrameCount,
                             m_u32SamplesPerFrame, m_pf32Coefficients );
+
+                VrmsAmplititudeDetected(
+                    vrms_1stLPF_previous_output,
+                    pf32InputFrames,
+                    ppInputConnections[0]->u32ValidFrameCount,
+                    m_u32SamplesPerFrame,
+                    vrms_1stLPF_alpha_coefficients,
+                    vrms_1stLPF_previous_output[0],
+                    vrms_1stLPF_previous_output[1]);
             }
             
             // copy the memory only if there is an output connection, and input/output pointers are unequal
@@ -453,16 +530,18 @@ HRESULT CSwapAPOMFX::Initialize(UINT32 cbDataSize, BYTE* pbyData)
         wil::com_ptr_nothrow<IAudioProcessingObjectRTQueueService> apoRtQueueService;
         hr = papoSysFxInit3->pServiceProvider->QueryService(SID_AudioProcessingObjectRTQueue, IID_PPV_ARGS(&apoRtQueueService));
         IF_FAILED_JUMP(hr, Exit);
+        LogHr(L" CSwapAPOMFX::Initialize()-----APOInitSystemEffects3--papoSysFxInit3->pServiceProvider->QueryService()\n", hr);
 
         // Call the GetRealTimeWorkQueue to get the ID of a work queue that can be used for scheduling tasks
         // that need to run at a real-time priority. The work queue ID is used with the Rtwq APIs.
         hr = apoRtQueueService->GetRealTimeWorkQueue(&m_queueId);
         IF_FAILED_JUMP(hr, Exit);
-
+        LogHr(L" CSwapAPOMFX::Initialize()-----APOInitSystemEffects3-apoRtQueueService->GetRealTimeWorkQueue()\n", hr);
         // Windows should pass a valid collection.
         ATLASSERT(papoSysFxInit3->pDeviceCollection != nullptr);
         IF_TRUE_ACTION_JUMP(papoSysFxInit3->pDeviceCollection == nullptr, hr = E_INVALIDARG, Exit);
-        
+        LogHr(L" CSwapAPOMFX::Initialize()-----APOInitSystemEffects3-papoSysFxInit3->pDeviceCollection\n", hr);
+
         // Use IMMDevice to activate IAudioSystemEffectsPropertyStore that contains the default, user and
         // volatile settings.
         IMMDeviceCollection* deviceCollection = reinterpret_cast<APOInitSystemEffects3*>(pbyData)->pDeviceCollection;
@@ -471,29 +550,35 @@ HRESULT CSwapAPOMFX::Initialize(UINT32 cbDataSize, BYTE* pbyData)
         // (It is the last device in the device collection)
         hr = deviceCollection->GetCount(&numDevices);
         IF_FAILED_JUMP(hr, Exit);
+        LogHr(L" CSwapAPOMFX::Initialize()-----APOInitSystemEffects3-deviceCollection->GetCount()\n", hr);
+		LogHrFmt(L" CSwapAPOMFX::Initialize()-----APOInitSystemEffects3-numDevices=%u\n", numDevices);
 
         hr = numDevices > 0 ? S_OK : E_UNEXPECTED;
         IF_FAILED_JUMP(hr, Exit);
 
         hr = deviceCollection->Item(numDevices - 1, &m_audioEndpoint);
         IF_FAILED_JUMP(hr, Exit);
+        LogHr(L" CSwapAPOMFX::Initialize()-----APOInitSystemEffects3-deviceCollection->Item()\n", hr);
+        //LogHrFmt(L" CSwapAPOMFX::Initialize()-----APOInitSystemEffects3-m_audioEndpoint=0x%8x\n", m_audioEndpoint);
 
         wil::unique_prop_variant activationParam;
         hr = InitPropVariantFromCLSID(SWAP_APO_SFX_CONTEXT, &activationParam);
         IF_FAILED_JUMP(hr, Exit);
+        LogHr(L" CSwapAPOMFX::Initialize()-----APOInitSystemEffects3-InitPropVariantFromCLSID()\n", hr);
 
         wil::com_ptr_nothrow<IAudioSystemEffectsPropertyStore> effectsPropertyStore;
         hr = m_audioEndpoint->Activate(__uuidof(effectsPropertyStore), CLSCTX_ALL, &activationParam, effectsPropertyStore.put_void());
         IF_FAILED_JUMP(hr, Exit);
+        LogHr(L" CSwapAPOMFX::Initialize()-----APOInitSystemEffects3- m_audioEndpoint->Activate()\n", hr);
 
         // This is where an APO might want to open the volatile or default property stores as well
         // Use STGM_READWRITE if IPropertyStore::SetValue is needed.
         hr = effectsPropertyStore->OpenUserPropertyStore(STGM_READ, m_userStore.put());
         IF_FAILED_JUMP(hr, Exit);
-
+        LogHr(L" CSwapAPOMFX::Initialize()-----APOInitSystemEffects3- effectsPropertyStore->OpenUserPropertyStore()\n", hr);
         // Save the processing mode being initialized.
         processingMode = papoSysFxInit3->AudioProcessingMode;
-
+        LogHrGuid(L" CSwapAPOMFX::Initialize()-----APOInitSystemEffects3- processingMode \n", hr, processingMode);
         ProprietaryCommunicationWithDriver(papoSysFxInit3->pDeviceCollection, papoSysFxInit3->nSoftwareIoDeviceInCollection, papoSysFxInit3->nSoftwareIoConnectorIndex);
     }
     else if (cbDataSize == sizeof(APOInitSystemEffects2))
@@ -870,29 +955,36 @@ HRESULT CSwapAPOMFX::ProprietaryCommunicationWithDriver(IMMDeviceCollection *pDe
     if (pDeviceCollection == nullptr)
     {
         hr = E_POINTER;
+		LogHr(L" CSwapAPOMFX::ProprietaryCommunicationWithDriver()-----pDeviceCollection is nullptr\n", hr);
         IF_FAILED_JUMP(hr, Exit);
     }
 
     // Get the target IMMDevice
     hr = pDeviceCollection->Item(nSoftwareIoDeviceInCollection, &m_deviceTopologyMMDevice);
+	LogHr(L" CSwapAPOMFX::ProprietaryCommunicationWithDriver()-----pDeviceCollection->Item()\n", hr);
     IF_FAILED_JUMP(hr, Exit);
 
     // Instantiate a device topology instance
     hr = m_deviceTopologyMMDevice->Activate(__uuidof(IDeviceTopology), CLSCTX_ALL, NULL, (void**)&spMyDeviceTopology);
+	LogHr(L" CSwapAPOMFX::ProprietaryCommunicationWithDriver()-----m_deviceTopologyMMDevice->Activate()\n", hr);
     IF_FAILED_JUMP(hr, Exit);
 
     // retrieve connect instance
     hr = spMyDeviceTopology->GetConnector(nSoftwareIoConnectorIndex, &spMyConnector);
+	LogHr(L" CSwapAPOMFX::ProprietaryCommunicationWithDriver()-----spMyDeviceTopology->GetConnector()\n", hr);
     IF_FAILED_JUMP(hr, Exit);
 
     // activate IKsControl on the IMMDevice
     hr = m_deviceTopologyMMDevice->Activate(__uuidof(IKsControl), CLSCTX_INPROC_SERVER, NULL, (void**)&spKsControl);
+	LogHr(L" CSwapAPOMFX::ProprietaryCommunicationWithDriver()-----m_deviceTopologyMMDevice->Activate(IKsControl)\n", hr);
     IF_FAILED_JUMP(hr, Exit);
 
     // get KS pin id
     hr = spMyConnector->QueryInterface(__uuidof(IPart), (void**)&spMyConnectorPart);
+	LogHr(L" CSwapAPOMFX::ProprietaryCommunicationWithDriver()-----spMyConnector->QueryInterface(IPart)\n", hr);
     IF_FAILED_JUMP(hr, Exit);
     hr = spMyConnectorPart->GetLocalId(&myPartId);
+	LogHr(L" CSwapAPOMFX::ProprietaryCommunicationWithDriver()-----spMyConnectorPart->GetLocalId()\n", hr);
     IF_FAILED_JUMP(hr, Exit);
 
     uKsPinId = myPartId & 0x0000ffff;
@@ -908,11 +1000,13 @@ HRESULT CSwapAPOMFX::ProprietaryCommunicationWithDriver(IMMDeviceCollection *pDe
                                     NULL,
                                     0,
                                     &ulBytesReturned );
+	LogHr(L" CSwapAPOMFX::ProprietaryCommunicationWithDriver()-----spKsControl->KsProperty() to get size\n", hr);
     IF_FAILED_JUMP(hr, Exit);
 
     if( !spKsMultipleItem.AllocateBytes(ulBytesReturned) )
     {
         hr = E_OUTOFMEMORY;
+		LogHr(L" CSwapAPOMFX::ProprietaryCommunicationWithDriver()-----spKsMultipleItem.AllocateBytes() failed\n", hr); 
         IF_FAILED_JUMP(hr, Exit);
     }
 
@@ -922,6 +1016,7 @@ HRESULT CSwapAPOMFX::ProprietaryCommunicationWithDriver(IMMDeviceCollection *pDe
                                     spKsMultipleItem,
                                     ulBytesReturned,
                                     &ulBytesReturned );
+	LogHr(L" CSwapAPOMFX::ProprietaryCommunicationWithDriver()-----spKsControl->KsProperty() to get data\n", hr);
     IF_FAILED_JUMP(hr, Exit);
 
     // Upon successful return, effect guids could be found in the memory following (spKsMultipleItem.m_pData + 1)
